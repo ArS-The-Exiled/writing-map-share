@@ -2384,9 +2384,17 @@
     const selectedIds = new Set(selected.map(node => node.id));
     const nodeById = new Map(state.nodes.map(node => [node.id, node]));
     const adjacent = new Map(state.nodes.map(node => [node.id, []]));
+    const timelineSeeds = new Set();
     state.edges.forEach(edge => {
       const fromId = edge.from?.nodeId, toId = edge.to?.nodeId;
       if (!adjacent.has(fromId) || !adjacent.has(toId) || fromId === toId) return;
+      const fromTimeline = edge.from?.side === 'timeline' && isMajorNode(nodeById.get(fromId));
+      const toTimeline = edge.to?.side === 'timeline' && isMajorNode(nodeById.get(toId));
+      if (fromTimeline || toTimeline) {
+        if (fromTimeline && !toTimeline && !isMajorNode(nodeById.get(toId))) timelineSeeds.add(toId);
+        if (toTimeline && !fromTimeline && !isMajorNode(nodeById.get(fromId))) timelineSeeds.add(fromId);
+        return;
+      }
       adjacent.get(fromId).push(toId);
       adjacent.get(toId).push(fromId);
     });
@@ -2410,17 +2418,17 @@
     });
 
     const firstLayerX = majorNodes.length
-      ? FIRST_X + Math.max(...majorNodes.map(nodeWidth)) + GRID_X_GAP
+      ? FIRST_X
       : allRegularNodes.length ? Math.max(FIRST_X, Math.min(...allRegularNodes.map(node => node.x))) : FIRST_X;
     const depth = new Map();
-    const queue = majorNodes.map(node => node.id);
-    queue.forEach(id => depth.set(id, 0));
-    // Connections have no arrowheads, so use undirected distance from a major node.
+    const queue = [];
+    majorNodes.forEach(node => { depth.set(node.id, 1); queue.push(node.id); });
+    timelineSeeds.forEach(id => { depth.set(id, 1); queue.push(id); });
+    // Timeline-point links and card-port links belong to different layers.
     for (let index = 0; index < queue.length; index++) {
       const id = queue[index];
       adjacent.get(id).forEach(nextId => {
-        const next = nodeById.get(nextId);
-        if (!next || isMajorNode(next)) return;
+        if (!nodeById.has(nextId)) return;
         const nextDepth = depth.get(id) + 1;
         if (depth.has(nextId) && depth.get(nextId) <= nextDepth) return;
         depth.set(nextId, nextDepth);
@@ -2434,9 +2442,10 @@
       depth.set(node.id, Math.max(1, Math.round((node.x - firstLayerX) / COLUMN_STEP) + 1));
     });
 
-    const maxDepth = Math.max(1, ...allRegularNodes.map(node => depth.get(node.id) || 1));
+    const layoutNodes = [...majorNodes, ...allRegularNodes];
+    const maxDepth = Math.max(1, ...layoutNodes.map(node => depth.get(node.id) || 1));
     const layerWidths = new Map();
-    allRegularNodes.forEach(node => {
+    layoutNodes.forEach(node => {
       const level = depth.get(node.id) || 1;
       layerWidths.set(level, Math.max(layerWidths.get(level) || CARD_WIDTH, nodeWidth(node)));
     });
@@ -2514,7 +2523,7 @@
       });
       const minShift = Math.max(...fitted.map((center, index) => 24 - (center - heights[index] / 2)));
       const columnX = layerX.get(level) || firstLayerX;
-      const obstacles = state.nodes.filter(node => !selectedIds.has(node.id) && node.hasCard !== false);
+      const obstacles = state.nodes.filter(node => (isMajorNode(node) || !selectedIds.has(node.id)) && node.hasCard !== false);
       const forbidden = [];
       nodes.forEach((node, index) => {
         const width = nodeWidth(node);
