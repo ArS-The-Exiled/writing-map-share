@@ -2381,65 +2381,140 @@
   function organizeSelected() {
     const selected = state.nodes.filter(node => selectedNodeIds.has(node.id));
     if (selected.length < 2) return;
-    const ids = new Set(selected.map(node => node.id));
-    const outgoing = new Map(selected.map(node => [node.id, []]));
-    const indegree = new Map(selected.map(node => [node.id, 0]));
+    const regularNodes = selected.filter(node => !isMajorNode(node));
+    if (!regularNodes.length) return;
+    const selectedIds = new Set(selected.map(node => node.id));
+    const nodeById = new Map(state.nodes.map(node => [node.id, node]));
+    const outgoing = new Map(state.nodes.map(node => [node.id, []]));
+    const incoming = new Map(state.nodes.map(node => [node.id, []]));
     state.edges.forEach(edge => {
-      if (!ids.has(edge.from.nodeId) || !ids.has(edge.to.nodeId)) return;
-      outgoing.get(edge.from.nodeId).push(edge.to.nodeId);
-      indegree.set(edge.to.nodeId, indegree.get(edge.to.nodeId) + 1);
+      const fromId = edge.from?.nodeId, toId = edge.to?.nodeId;
+      if (!outgoing.has(fromId) || !incoming.has(toId)) return;
+      outgoing.get(fromId).push(toId);
+      incoming.get(toId).push(fromId);
     });
+
+    const allRegularNodes = state.nodes.filter(node => !isMajorNode(node));
+    const majorNodes = state.nodes.filter(isMajorNode);
+    const firstLayerX = majorNodes.length
+      ? FIRST_X + Math.max(...majorNodes.map(nodeWidth)) + 170
+      : Math.max(FIRST_X, Math.min(...allRegularNodes.map(node => node.x)));
     const depth = new Map();
-    const queue = selected.filter(node => indegree.get(node.id) === 0).map(node => node.id);
-    queue.forEach(id => depth.set(id, 0));
-    for (let index = 0; index < queue.length; index++) {
-      const id = queue[index];
-      outgoing.get(id).forEach(next => {
-        const nextDepth = (depth.get(id) || 0) + 1;
-        if (!depth.has(next) || nextDepth < depth.get(next)) {
-          depth.set(next, nextDepth);
-          queue.push(next);
-        }
+    const majorQueue = majorNodes.map(node => node.id);
+    majorQueue.forEach(id => depth.set(id, 0));
+    for (let index = 0; index < majorQueue.length; index++) {
+      const id = majorQueue[index];
+      outgoing.get(id).forEach(nextId => {
+        const next = nodeById.get(nextId);
+        if (!next || isMajorNode(next)) return;
+        const nextDepth = depth.get(id) + 1;
+        if (depth.has(nextId) && depth.get(nextId) <= nextDepth) return;
+        depth.set(nextId, nextDepth);
+        majorQueue.push(nextId);
       });
     }
-    selected.forEach(node => { if (!depth.has(node.id)) depth.set(node.id, 0); });
-    const majorNodes = selected.filter(isMajorNode).sort((a, b) => a.y - b.y);
-    const regularNodes = selected.filter(node => !isMajorNode(node));
-    const hasMajorNodes = majorNodes.length > 0;
-    const originX = regularNodes.length
-      ? Math.max(FIRST_X, hasMajorNodes ? FIRST_X + Math.max(...majorNodes.map(node => nodeWidth(node))) + 145 : Math.min(...regularNodes.map(node => node.x)))
-      : FIRST_X;
-    const originY = Math.max(24, Math.min(...selected.map(node => node.y)));
-    const columns = new Map();
-    const minRegularDepth = regularNodes.length ? Math.min(...regularNodes.map(node => depth.get(node.id))) : 0;
-    regularNodes.forEach(node => {
-      const level = depth.get(node.id) - minRegularDepth;
-      if (!columns.has(level)) columns.set(level, []);
-      columns.get(level).push(node);
+
+    // Keep unattached components in sensible layers too, without treating an
+    // arbitrary selected node as the root of the whole selection.
+    const unanchoredIds = new Set(allRegularNodes.filter(node => !depth.has(node.id)).map(node => node.id));
+    const unanchoredIncomingCount = new Map([...unanchoredIds].map(id => [id, 0]));
+    unanchoredIds.forEach(id => incoming.get(id).forEach(parentId => {
+      if (unanchoredIds.has(parentId)) unanchoredIncomingCount.set(id, unanchoredIncomingCount.get(id) + 1);
+    }));
+    const unanchoredQueue = [...unanchoredIds].filter(id => unanchoredIncomingCount.get(id) === 0);
+    unanchoredQueue.forEach(id => depth.set(id, 1));
+    for (let index = 0; index < unanchoredQueue.length; index++) {
+      const id = unanchoredQueue[index];
+      outgoing.get(id).forEach(nextId => {
+        if (!unanchoredIds.has(nextId)) return;
+        const nextDepth = depth.get(id) + 1;
+        if (depth.has(nextId) && depth.get(nextId) <= nextDepth) return;
+        depth.set(nextId, nextDepth);
+        unanchoredQueue.push(nextId);
+      });
+    }
+    unanchoredIds.forEach(id => {
+      if (depth.has(id)) return;
+      const node = nodeById.get(id);
+      depth.set(id, Math.max(1, Math.round((node.x - firstLayerX) / COLUMN_STEP) + 1));
     });
-    const before = captureChangeStart();
-    let columnX = originX;
-    [...columns.entries()].sort((a, b) => a[0] - b[0]).forEach(([level, nodes], columnIndex) => {
-      if (columnIndex) {
-        const previous = columns.get(level - 1) || [...columns.entries()].sort((a, b) => a[0] - b[0])[columnIndex - 1][1];
-        columnX += Math.max(...previous.map(node => nodeWidth(node))) + 145;
+
+    const maxDepth = Math.max(1, ...allRegularNodes.map(node => depth.get(node.id) || 1));
+    const layerWidths = new Map();
+    allRegularNodes.forEach(node => {
+      const level = depth.get(node.id) || 1;
+      layerWidths.set(level, Math.max(layerWidths.get(level) || CARD_WIDTH, nodeWidth(node)));
+    });
+    const layerX = new Map();
+    let nextColumnX = firstLayerX;
+    for (let level = 1; level <= maxDepth; level++) {
+      layerX.set(level, nextColumnX);
+      nextColumnX += (layerWidths.get(level) || CARD_WIDTH) + 170;
+    }
+
+    const selectedByLayer = new Map();
+    regularNodes.forEach(node => {
+      const level = depth.get(node.id) || 1;
+      if (!selectedByLayer.has(level)) selectedByLayer.set(level, []);
+      selectedByLayer.get(level).push(node);
+    });
+    selectedByLayer.forEach(nodes => nodes.sort((a, b) => a.y - b.y));
+    const virtualY = new Map(regularNodes.map(node => [node.id, node.y]));
+    const selectedRegularIds = new Set(regularNodes.map(node => node.id));
+    const anchorY = id => selectedRegularIds.has(id) ? virtualY.get(id) : nodeById.get(id)?.y;
+    const reorderLayer = (level, neighborIdsForNode) => {
+      const nodes = selectedByLayer.get(level);
+      if (!nodes || nodes.length < 2) return;
+      const oldSlots = new Map(nodes.map(node => [node.id, virtualY.get(node.id)]));
+      const slots = [...oldSlots.values()].sort((a, b) => a - b);
+      const score = new Map(nodes.map(node => {
+        const neighbors = neighborIdsForNode(node).map(anchorY).filter(Number.isFinite);
+        return [node.id, neighbors.length ? neighbors.reduce((sum, value) => sum + value, 0) / neighbors.length : oldSlots.get(node.id)];
+      }));
+      nodes.sort((a, b) => score.get(a.id) - score.get(b.id) || oldSlots.get(a.id) - oldSlots.get(b.id));
+      nodes.forEach((node, index) => virtualY.set(node.id, slots[index]));
+    };
+
+    // Alternate parent and child barycenter sweeps to reduce edge crossings.
+    for (let sweep = 0; sweep < 4; sweep++) {
+      for (let level = 1; level <= maxDepth; level++) {
+        reorderLayer(level, node => incoming.get(node.id).filter(id => (depth.get(id) ?? -1) < level));
       }
-      nodes.sort((a, b) => a.y - b.y);
-      let y = originY;
+      for (let level = maxDepth; level >= 1; level--) {
+        reorderLayer(level, node => outgoing.get(node.id).filter(id => (depth.get(id) ?? -1) > level));
+      }
+    }
+
+    const obstacles = state.nodes.filter(node => !selectedIds.has(node.id) && node.hasCard !== false);
+    const originY = Math.max(24, Math.min(...regularNodes.map(node => node.y)));
+    const before = captureChangeStart();
+    [...selectedByLayer.entries()].sort((a, b) => a[0] - b[0]).forEach(([level, nodes]) => {
+      const columnX = layerX.get(level) || firstLayerX;
+      let nextY = originY;
       nodes.forEach(node => {
+        const width = nodeWidth(node);
+        const height = positions.get(node.id)?.height || 126;
+        let y = nextY;
+        let collided = true;
+        while (collided) {
+          collided = false;
+          obstacles.forEach(obstacle => {
+            const obstacleWidth = nodeWidth(obstacle);
+            const obstacleHeight = positions.get(obstacle.id)?.height || 126;
+            const overlapsX = columnX < obstacle.x + obstacleWidth && columnX + width > obstacle.x;
+            const overlapsY = y < obstacle.y + obstacleHeight + 44 && y + height + 44 > obstacle.y;
+            if (!overlapsX || !overlapsY) return;
+            y = obstacle.y + obstacleHeight + 44;
+            collided = true;
+          });
+        }
         node.x = columnX;
         node.y = y;
-        y += (positions.get(node.id)?.height || 126) + 38;
+        nextY = y + height + 44;
       });
-    });
-    let majorY = originY;
-    majorNodes.forEach(node => {
-      node.x = FIRST_X; node.y = majorY;
-      majorY += (positions.get(node.id)?.height || 126) + 38;
     });
     drawMap(); recordHistory(before); saveSoon();
   }
-
   function downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
