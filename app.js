@@ -2381,62 +2381,57 @@
   function organizeSelected() {
     const selected = state.nodes.filter(node => selectedNodeIds.has(node.id));
     if (selected.length < 2) return;
-    const regularNodes = selected.filter(node => !isMajorNode(node));
-    if (!regularNodes.length) return;
     const selectedIds = new Set(selected.map(node => node.id));
     const nodeById = new Map(state.nodes.map(node => [node.id, node]));
-    const outgoing = new Map(state.nodes.map(node => [node.id, []]));
-    const incoming = new Map(state.nodes.map(node => [node.id, []]));
+    const adjacent = new Map(state.nodes.map(node => [node.id, []]));
     state.edges.forEach(edge => {
       const fromId = edge.from?.nodeId, toId = edge.to?.nodeId;
-      if (!outgoing.has(fromId) || !incoming.has(toId)) return;
-      outgoing.get(fromId).push(toId);
-      incoming.get(toId).push(fromId);
+      if (!adjacent.has(fromId) || !adjacent.has(toId) || fromId === toId) return;
+      adjacent.get(fromId).push(toId);
+      adjacent.get(toId).push(fromId);
     });
 
     const allRegularNodes = state.nodes.filter(node => !isMajorNode(node));
+    const regularNodes = selected.filter(node => !isMajorNode(node));
     const majorNodes = state.nodes.filter(isMajorNode);
+    const cardHeight = node => positions.get(node.id)?.height || 126;
+    const centerOf = node => node.y + cardHeight(node) / 2;
+    const GRID_X_GAP = 56;
+    const GRID_Y_GAP = 22;
+    const before = captureChangeStart();
+
+    // Keep timeline order and separate any major cards that currently overlap.
+    let timelineBottom = 24;
+    [...majorNodes].sort((a, b) => a.y - b.y).forEach(node => {
+      const y = Math.max(24, node.y, timelineBottom + 36);
+      node.x = FIRST_X;
+      node.y = y;
+      timelineBottom = y + cardHeight(node);
+    });
+
     const firstLayerX = majorNodes.length
-      ? FIRST_X + Math.max(...majorNodes.map(nodeWidth)) + 170
-      : Math.max(FIRST_X, Math.min(...allRegularNodes.map(node => node.x)));
+      ? FIRST_X + Math.max(...majorNodes.map(nodeWidth)) + GRID_X_GAP
+      : allRegularNodes.length ? Math.max(FIRST_X, Math.min(...allRegularNodes.map(node => node.x))) : FIRST_X;
     const depth = new Map();
-    const majorQueue = majorNodes.map(node => node.id);
-    majorQueue.forEach(id => depth.set(id, 0));
-    for (let index = 0; index < majorQueue.length; index++) {
-      const id = majorQueue[index];
-      outgoing.get(id).forEach(nextId => {
+    const queue = majorNodes.map(node => node.id);
+    queue.forEach(id => depth.set(id, 0));
+    // Connections have no arrowheads, so use undirected distance from a major node.
+    for (let index = 0; index < queue.length; index++) {
+      const id = queue[index];
+      adjacent.get(id).forEach(nextId => {
         const next = nodeById.get(nextId);
         if (!next || isMajorNode(next)) return;
         const nextDepth = depth.get(id) + 1;
         if (depth.has(nextId) && depth.get(nextId) <= nextDepth) return;
         depth.set(nextId, nextDepth);
-        majorQueue.push(nextId);
+        queue.push(nextId);
       });
     }
 
-    // Keep unattached components in sensible layers too, without treating an
-    // arbitrary selected node as the root of the whole selection.
-    const unanchoredIds = new Set(allRegularNodes.filter(node => !depth.has(node.id)).map(node => node.id));
-    const unanchoredIncomingCount = new Map([...unanchoredIds].map(id => [id, 0]));
-    unanchoredIds.forEach(id => incoming.get(id).forEach(parentId => {
-      if (unanchoredIds.has(parentId)) unanchoredIncomingCount.set(id, unanchoredIncomingCount.get(id) + 1);
-    }));
-    const unanchoredQueue = [...unanchoredIds].filter(id => unanchoredIncomingCount.get(id) === 0);
-    unanchoredQueue.forEach(id => depth.set(id, 1));
-    for (let index = 0; index < unanchoredQueue.length; index++) {
-      const id = unanchoredQueue[index];
-      outgoing.get(id).forEach(nextId => {
-        if (!unanchoredIds.has(nextId)) return;
-        const nextDepth = depth.get(id) + 1;
-        if (depth.has(nextId) && depth.get(nextId) <= nextDepth) return;
-        depth.set(nextId, nextDepth);
-        unanchoredQueue.push(nextId);
-      });
-    }
-    unanchoredIds.forEach(id => {
-      if (depth.has(id)) return;
-      const node = nodeById.get(id);
-      depth.set(id, Math.max(1, Math.round((node.x - firstLayerX) / COLUMN_STEP) + 1));
+    // Unanchored boxes keep a layer inferred from their current horizontal position.
+    allRegularNodes.forEach(node => {
+      if (depth.has(node.id)) return;
+      depth.set(node.id, Math.max(1, Math.round((node.x - firstLayerX) / COLUMN_STEP) + 1));
     });
 
     const maxDepth = Math.max(1, ...allRegularNodes.map(node => depth.get(node.id) || 1));
@@ -2449,7 +2444,7 @@
     let nextColumnX = firstLayerX;
     for (let level = 1; level <= maxDepth; level++) {
       layerX.set(level, nextColumnX);
-      nextColumnX += (layerWidths.get(level) || CARD_WIDTH) + 170;
+      nextColumnX += (layerWidths.get(level) || CARD_WIDTH) + GRID_X_GAP;
     }
 
     const selectedByLayer = new Map();
@@ -2458,60 +2453,111 @@
       if (!selectedByLayer.has(level)) selectedByLayer.set(level, []);
       selectedByLayer.get(level).push(node);
     });
-    selectedByLayer.forEach(nodes => nodes.sort((a, b) => a.y - b.y));
-    const virtualY = new Map(regularNodes.map(node => [node.id, node.y]));
+    selectedByLayer.forEach(nodes => nodes.sort((a, b) => centerOf(a) - centerOf(b)));
+    const centers = new Map(state.nodes.map(node => [node.id, centerOf(node)]));
     const selectedRegularIds = new Set(regularNodes.map(node => node.id));
-    const anchorY = id => selectedRegularIds.has(id) ? virtualY.get(id) : nodeById.get(id)?.y;
-    const reorderLayer = (level, neighborIdsForNode) => {
+    const centerFor = id => centers.get(id) ?? (nodeById.has(id) ? centerOf(nodeById.get(id)) : NaN);
+    const neighboringIds = (node, level, direction) => adjacent.get(node.id).filter(id => {
+      const neighborDepth = depth.get(id);
+      return Number.isFinite(neighborDepth) && (direction === 'parents' ? neighborDepth < level : neighborDepth > level);
+    });
+
+    const reorderLayer = (level, direction) => {
       const nodes = selectedByLayer.get(level);
       if (!nodes || nodes.length < 2) return;
-      const oldSlots = new Map(nodes.map(node => [node.id, virtualY.get(node.id)]));
-      const slots = [...oldSlots.values()].sort((a, b) => a - b);
-      const score = new Map(nodes.map(node => {
-        const neighbors = neighborIdsForNode(node).map(anchorY).filter(Number.isFinite);
-        return [node.id, neighbors.length ? neighbors.reduce((sum, value) => sum + value, 0) / neighbors.length : oldSlots.get(node.id)];
+      const oldCenters = new Map(nodes.map(node => [node.id, centers.get(node.id)]));
+      const slots = [...oldCenters.values()].sort((a, b) => a - b);
+      const scores = new Map(nodes.map(node => {
+        const values = neighboringIds(node, level, direction).map(centerFor).filter(Number.isFinite);
+        return [node.id, values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : oldCenters.get(node.id)];
       }));
-      nodes.sort((a, b) => score.get(a.id) - score.get(b.id) || oldSlots.get(a.id) - oldSlots.get(b.id));
-      nodes.forEach((node, index) => virtualY.set(node.id, slots[index]));
+      nodes.sort((a, b) => scores.get(a.id) - scores.get(b.id) || oldCenters.get(a.id) - oldCenters.get(b.id));
+      nodes.forEach((node, index) => centers.set(node.id, slots[index]));
     };
 
-    // Alternate parent and child barycenter sweeps to reduce edge crossings.
+    const fitLayer = (level, direction) => {
+      const nodes = selectedByLayer.get(level);
+      if (!nodes?.length) return;
+      const heights = nodes.map(cardHeight);
+      const desired = nodes.map(node => {
+        const values = neighboringIds(node, level, direction).map(centerFor).filter(Number.isFinite);
+        return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : centerFor(node.id);
+      });
+      const prefix = [];
+      let distance = 0;
+      nodes.forEach((node, index) => {
+        prefix[index] = distance;
+        if (index < nodes.length - 1) distance += heights[index] / 2 + GRID_Y_GAP + heights[index + 1] / 2;
+      });
+
+      // Isotonic fitting keeps the layer ordered, avoids overlap, and shares
+      // the displacement evenly when sibling nodes need more vertical room.
+      const blocks = [];
+      nodes.forEach((node, index) => {
+        blocks.push({ start: index, end: index, sum: desired[index] - prefix[index], count: 1 });
+        while (blocks.length > 1) {
+          const last = blocks[blocks.length - 1];
+          const previous = blocks[blocks.length - 2];
+          if (previous.sum / previous.count <= last.sum / last.count) break;
+          blocks.splice(blocks.length - 2, 2, {
+            start: previous.start,
+            end: last.end,
+            sum: previous.sum + last.sum,
+            count: previous.count + last.count
+          });
+        }
+      });
+      const fitted = new Array(nodes.length);
+      blocks.forEach(block => {
+        const base = block.sum / block.count;
+        for (let index = block.start; index <= block.end; index++) fitted[index] = base + prefix[index];
+      });
+      const minShift = Math.max(...fitted.map((center, index) => 24 - (center - heights[index] / 2)));
+      const columnX = layerX.get(level) || firstLayerX;
+      const obstacles = state.nodes.filter(node => !selectedIds.has(node.id) && node.hasCard !== false);
+      const forbidden = [];
+      nodes.forEach((node, index) => {
+        const width = nodeWidth(node);
+        obstacles.forEach(obstacle => {
+          const overlapsX = columnX < obstacle.x + nodeWidth(obstacle) && columnX + width > obstacle.x;
+          if (!overlapsX) return;
+          const obstacleTop = obstacle.y;
+          const obstacleBottom = obstacle.y + cardHeight(obstacle);
+          const nodeTop = fitted[index] - heights[index] / 2;
+          const nodeBottom = fitted[index] + heights[index] / 2;
+          const low = obstacleTop - GRID_Y_GAP - nodeBottom;
+          const high = obstacleBottom + GRID_Y_GAP - nodeTop;
+          if (low <= high) forbidden.push([low, high]);
+        });
+      });
+      const candidates = [Math.max(0, minShift), minShift];
+      forbidden.forEach(([low, high]) => {
+        if (low - 1 >= minShift) candidates.push(low - 1);
+        if (high + 1 >= minShift) candidates.push(high + 1);
+      });
+      const isClear = shift => shift >= minShift && !forbidden.some(([low, high]) => shift >= low && shift <= high);
+      const clearCandidates = [...new Set(candidates)].filter(isClear);
+      const shift = clearCandidates.length
+        ? clearCandidates.sort((a, b) => Math.abs(a) - Math.abs(b))[0]
+        : Math.max(minShift, ...forbidden.map(([, high]) => high + 1));
+      nodes.forEach((node, index) => centers.set(node.id, fitted[index] + shift));
+    };
+
     for (let sweep = 0; sweep < 4; sweep++) {
       for (let level = 1; level <= maxDepth; level++) {
-        reorderLayer(level, node => incoming.get(node.id).filter(id => (depth.get(id) ?? -1) < level));
+        reorderLayer(level, 'parents');
+        fitLayer(level, 'parents');
       }
       for (let level = maxDepth; level >= 1; level--) {
-        reorderLayer(level, node => outgoing.get(node.id).filter(id => (depth.get(id) ?? -1) > level));
+        reorderLayer(level, 'children');
+        fitLayer(level, 'children');
       }
     }
 
-    const obstacles = state.nodes.filter(node => !selectedIds.has(node.id) && node.hasCard !== false);
-    const originY = Math.max(24, Math.min(...regularNodes.map(node => node.y)));
-    const before = captureChangeStart();
-    [...selectedByLayer.entries()].sort((a, b) => a[0] - b[0]).forEach(([level, nodes]) => {
-      const columnX = layerX.get(level) || firstLayerX;
-      let nextY = originY;
-      nodes.forEach(node => {
-        const width = nodeWidth(node);
-        const height = positions.get(node.id)?.height || 126;
-        let y = nextY;
-        let collided = true;
-        while (collided) {
-          collided = false;
-          obstacles.forEach(obstacle => {
-            const obstacleWidth = nodeWidth(obstacle);
-            const obstacleHeight = positions.get(obstacle.id)?.height || 126;
-            const overlapsX = columnX < obstacle.x + obstacleWidth && columnX + width > obstacle.x;
-            const overlapsY = y < obstacle.y + obstacleHeight + 44 && y + height + 44 > obstacle.y;
-            if (!overlapsX || !overlapsY) return;
-            y = obstacle.y + obstacleHeight + 44;
-            collided = true;
-          });
-        }
-        node.x = columnX;
-        node.y = y;
-        nextY = y + height + 44;
-      });
+    regularNodes.forEach(node => {
+      const level = depth.get(node.id) || 1;
+      node.x = layerX.get(level) || firstLayerX;
+      node.y = centers.get(node.id) - cardHeight(node) / 2;
     });
     drawMap(); recordHistory(before); saveSoon();
   }
